@@ -445,6 +445,23 @@ jobs:
           # Lock down binary and directory permissions (read+exec only) to prevent cross-step PATH hijacking
           chmod 555 "$RUNNER_TEMP/cmbin/cm"
           chmod 555 "$RUNNER_TEMP/cmbin"
+
+          # On Ubuntu 24.04+ runners enforcing AppArmor userns restrictions, load a binary-scoped
+          # AppArmor profile granting `userns` ONLY to the SHA-256-verified `cm` binary when cm_sandbox=true.
+          if [ "$CM_SANDBOX" = "true" ] && [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+              if command -v apparmor_parser >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+                CM_BIN_REAL="$(readlink -f "$RUNNER_TEMP/cmbin/cm")"
+                echo "Loading binary-scoped AppArmor userns profile for ${CM_BIN_REAL}..."
+                printf 'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile codemender-cli %s flags=(unconfined) {\n  userns,\n}\n' "$CM_BIN_REAL" \
+                  | sudo tee /etc/apparmor.d/codemender-cli >/dev/null
+                sudo apparmor_parser -r /etc/apparmor.d/codemender-cli
+              else
+                echo "::warning title=AppArmor UserNS Restricted::Runner enforces kernel.apparmor_restrict_unprivileged_userns=1 without passwordless sudo/apparmor_parser; cm_sandbox=true may fail unless preconfigured."
+              fi
+            fi
+          fi
+
           BINARY_SHA256="$(sha256sum "$RUNNER_TEMP/cmbin/cm" | awk '{print $1}')"
           echo "CLI Binary SHA-256:  $BINARY_SHA256"
           echo "$RUNNER_TEMP/cmbin" >> "$GITHUB_PATH"
