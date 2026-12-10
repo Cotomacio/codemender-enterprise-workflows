@@ -2,13 +2,23 @@
 # CodeMender Ignore File (.cmignore) — Enterprise Token & Scope Optimization
 # =============================================================================
 # Place this file at the root of an application repository to exclude
-# non-production files, test fixtures, generated clients, and static assets
-# from `cm find`, reducing scan latency and Gemini Enterprise token consumption.
+# non-production files, test suites, lockfiles, generated stubs, and binary
+# assets from `cm find`, reducing scan latency and Gemini Enterprise token spend.
+#
+# Security Note:
+#   - Database migrations/SQL (`migrations/`, `*.sql`), OpenAPI specs, and
+#     browser-served folders (`public/`, `static/`, `assets/`) are intentionally
+#     NOT blanket-ignored because they frequently contain stored-procedure SQLi,
+#     RLS/privilege bugs, auth schema context, DOM XSS, or hardcoded API keys.
+#   - Only minified bundles, sourcemaps, and binary media assets are excluded.
+#   - On pull_request gates, the reusable workflow enforces the reviewed
+#     base-branch `.cmignore` so PRs cannot weaken exclusions mid-review.
 # =============================================================================
 
-# Dependency, VCS & Local Tooling Directories
+# Dependency, VCS, Cache & Local Tooling Directories
 .git/
 .cm_project/
+.codemender/
 .exploit/
 node_modules/
 vendor/
@@ -16,12 +26,26 @@ target/
 build/
 dist/
 out/
+.next/
+.nuxt/
+coverage/
+.terraform/
 .gradle/
 .mvn/
 .venv/
 venv/
 __pycache__/
 *.sarif
+
+# Package Lockfiles (scanned by SCA / Wiz, not source SAST)
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+go.sum
+Cargo.lock
+poetry.lock
+Pipfile.lock
+composer.lock
 
 # Unit / Integration Test Suites & Mock Data
 **/test/**
@@ -35,31 +59,39 @@ __pycache__/
 **/*_test.py
 **/*.spec.ts
 **/*.test.ts
+**/*.spec.tsx
+**/*.test.tsx
 **/*.spec.js
 **/*.test.js
+**/*.spec.jsx
+**/*.test.jsx
 testdata/
 fixtures/
 
-# Generated Code, Protobufs & OpenAPI / Swagger Stubs
+# Generated Protobuf / Client Stubs (avoid blanket `**/gen/**` which can hide real modules)
 **/generated/**
-**/gen/**
 **/*.pb.go
 **/*_pb2.py
 **/*_pb2_grpc.py
-openapi/
-swagger/
 
-# Database Migrations & Static Assets
-migrations/
-flyway/
-liquibase/
-public/
-static/
-assets/
+# Minified Bundles, Sourcemaps, Documentation & Binary Media Assets
 docs/
 *.min.js
+*.min.css
 *.bundle.js
 *.map
-# Note: Remove `*.sql` below if your repository contains PL/SQL stored procedures or dynamic SQL templates requiring security analysis.
-*.sql
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.ico
+*.webp
+*.woff
+*.woff2
+*.ttf
+*.eot
+*.pdf
+# Note: `*.md` excludes Markdown docs from `cm find`; `cm fix --trust-repo-instructions`
+# reads repo-root `AGENTS.md` directly when explicitly enabled on trusted first-party repos.
 *.md

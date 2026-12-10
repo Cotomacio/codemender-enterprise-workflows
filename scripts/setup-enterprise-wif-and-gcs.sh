@@ -12,13 +12,21 @@
 #   2. Creates the dedicated `codemender-ci` Service Account.
 #   3. Grants `roles/aiplatform.user`, `roles/aiplatform.agentsUser` (CodeMender
 #      v0.18.0+ Agent/Task API role), and `roles/serviceusage.serviceUsageConsumer`.
+#      Note (Dec 7, 2026 IAM update): Removal of Memory Bank (10) & Sessions (7)
+#      permissions from `roles/aiplatform.user` does NOT affect CodeMender CLI,
+#      which uses Interactions API (`aiplatform.interactions.create/get`) and
+#      Task API (`roles/aiplatform.agentsUser`).
 #   4. Creates a hardened GCS Bucket (`--uniform-bucket-level-access`,
-#      `--public-access-prevention`, configurable WORM `--retention-period`,
+#      `--public-access-prevention`, configurable `--retention-period`,
 #      optional Cloud KMS CMEK) and grants ONLY `roles/storage.objectCreator`
-#      (true append-only audit trail — runners cannot delete or overwrite logs).
-#   5. Creates/updates an Organization-wide Workload Identity Pool & OIDC Provider
-#      with `assertion.job_workflow_ref` enforcement so ONLY jobs executing the
-#      central reusable workflow can impersonate the Service Account.
+#      (append-only for runners — runners cannot delete or overwrite logs).
+#      Note: `--retention-period` creates an UNLOCKED retention policy; for
+#      irreversible WORM compliance, lock manually after validation via:
+#      `gcloud storage buckets update gs://<bucket> --lock-retention-period`.
+#   5. Creates/updates a dedicated Workload Identity Pool & OIDC Provider with
+#      `assertion.job_workflow_ref` pinned strictly to release tags (`@refs/tags/v`)
+#      and/or `@refs/heads/main` (preventing arbitrary hub branches from minting
+#      tokens). Keep this pool dedicated to CodeMender's OIDC provider.
 #
 # Required Operator IAM Roles (on $PROJECT_ID):
 #   - roles/serviceusage.serviceUsageAdmin       (Enable Google Cloud APIs)
@@ -39,7 +47,11 @@ PROJECT_ID="${PROJECT_ID:?ERROR: Set PROJECT_ID environment variable}"
 GITHUB_ORG="${GITHUB_ORG:?ERROR: Set GITHUB_ORG environment variable}"
 HUB_REPO="${HUB_REPO:-codemender-enterprise-workflows}"
 ENFORCE_JOB_WORKFLOW_REF="${ENFORCE_JOB_WORKFLOW_REF:-true}"
+# Restrict central reusable workflow refs: 'tags-and-main' (default), 'tags-only' (strictest), or 'any'
+ALLOWED_WORKFLOW_REF_MODE="${ALLOWED_WORKFLOW_REF_MODE:-tags-and-main}"
 SA_NAME="${SA_NAME:-codemender-ci}"
+# IMPORTANT: Keep POOL_ID dedicated exclusively to CodeMender's OIDC provider so no sibling
+# provider in the same pool can bypass the job_workflow_ref attribute condition.
 POOL_ID="${POOL_ID:-github-org-pool}"
 PROVIDER_ID="${PROVIDER_ID:-codemender-oidc}"
 TELEMETRY_BUCKET="${TELEMETRY_BUCKET:-${PROJECT_ID}-codemender-telemetry}"
@@ -108,11 +120,15 @@ for ROLE in "roles/aiplatform.user" "roles/serviceusage.serviceUsageConsumer"; d
     --quiet >/dev/null
 done
 # Grant roles/aiplatform.agentsUser (CodeMender v0.18.0+ Agent/Task API role for CI/CD service accounts)
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+if ! gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="roles/aiplatform.agentsUser" \
   --condition=None \
-  --quiet >/dev/null 2>&1 || echo "  Note: roles/aiplatform.agentsUser not yet available in ${PROJECT_ID}; continuing with roles/aiplatform.user."
+  --quiet >/dev/null; then
+  echo "WARNING: Failed to bind roles/aiplatform.agentsUser on ${PROJECT_ID}." >&2
+  echo "         If using CodeMender Task API (\$CM_TASK_AGENT_ID), bind it manually:" >&2
+  echo "         gcloud projects add-iam-policy-binding ${PROJECT_ID} --member=serviceAccount:${SA_EMAIL} --role=roles/aiplatform.agentsUser" >&2
+fi
 
 echo "==> [4/6] Creating & Hardening Append-Only GCS Telemetry Bucket gs://${TELEMETRY_BUCKET}..."
 if ! gcloud storage buckets describe "gs://${TELEMETRY_BUCKET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
@@ -171,8 +187,23 @@ if ! gcloud iam workload-identity-pools describe "${POOL_ID}" \
 fi
 
 ATTR_MAPPING="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_owner=assertion.repository_owner,attribute.job_workflow_ref=assertion.job_workflow_ref"
+WORKFLOW_BASE="${GITHUB_ORG}/${HUB_REPO}/.github/workflows/codemender-reusable.yml"
 if [ "${ENFORCE_JOB_WORKFLOW_REF}" = "true" ]; then
-  ATTR_CONDITION="assertion.repository_owner == '${GITHUB_ORG}' && assertion.job_workflow_ref.startsWith('${GITHUB_ORG}/${HUB_REPO}/.github/workflows/codemender-reusable.yml@')"
+  case "${ALLOWED_WORKFLOW_REF_MODE}" in
+    tags-only)
+      ATTR_CONDITION="assertion.repository_owner == '${GITHUB_ORG}' && assertion.job_workflow_ref.startsWith('${WORKFLOW_BASE}@refs/tags/v')"
+      ;;
+    tags-and-main)
+      ATTR_CONDITION="assertion.repository_owner == '${GITHUB_ORG}' && (assertion.job_workflow_ref == '${WORKFLOW_BASE}@refs/heads/main' || assertion.job_workflow_ref.startsWith('${WORKFLOW_BASE}@refs/tags/v'))"
+      ;;
+    any)
+      ATTR_CONDITION="assertion.repository_owner == '${GITHUB_ORG}' && assertion.job_workflow_ref.startsWith('${WORKFLOW_BASE}@')"
+      ;;
+    *)
+      echo "ERROR: ALLOWED_WORKFLOW_REF_MODE must be 'tags-only', 'tags-and-main', or 'any'." >&2
+      exit 1
+      ;;
+  esac
 else
   ATTR_CONDITION="assertion.repository_owner == '${GITHUB_ORG}'"
 fi
@@ -225,6 +256,6 @@ Security Controls Applied:
   - WIF Job Workflow Binding : ${ATTR_CONDITION}
   - GCS Audit Bucket Role    : roles/storage.objectCreator (Append-Only)
   - GCS Public Access        : Enforced Prevention + Uniform Bucket-Level Access
-  - GCS WORM Retention       : ${RETENTION_PERIOD:-disabled}
+  - GCS Retention Policy     : ${RETENTION_PERIOD:-disabled} (unlocked — run --lock-retention-period manually for immutable WORM)
 ================================================================================
 EOF

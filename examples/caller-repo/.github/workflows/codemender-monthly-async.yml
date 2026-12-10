@@ -3,18 +3,20 @@ name: CodeMender — Monthly Deep Audit & Autonomous Remediation
 # =============================================================================
 # Caller Workflow Template (Copy into application repositories)
 # =============================================================================
-# Runs an asynchronous `--deep` CodeMender audit on the 1st Monday of each month
+# Runs an asynchronous `--deep` CodeMender audit on the 1st of each month
 # (or on-demand), uploads SARIF v2.1.0 to GitHub Code Scanning, and opens an
 # automated Pull Request (`cm fix`) for up to 5 CRITICAL/HIGH findings.
 #
 # Supply-Chain Governance Note:
-#   For production environments, pin `uses:` below to an immutable release tag
-#   (e.g., `@v1.0.0`) or 40-char commit SHA instead of `@main`.
+#   Replace `<ORG>` and pin `uses:` to an immutable signed release tag
+#   (e.g., `@v1.0.0`) or 40-char commit SHA instead of `@main` in production.
 # =============================================================================
 
 on:
   schedule:
-    - cron: '0 6 1-7 * 1'   # 06:00 UTC on the first Monday of every month (deterministic jitter applied automatically)
+    # Runs at 06:00 UTC on the 1st day of every month (deterministic jitter applied automatically).
+    # NOTE: Avoid combining day-of-month (1-7) and day-of-week (1) in cron — POSIX evaluates both as OR (~10x runs/month).
+    - cron: '0 6 1 * *'
   workflow_dispatch:
     inputs:
       scan_mode:
@@ -30,6 +32,11 @@ on:
         required: false
         default: true
         type: boolean
+      dry_run:
+        description: 'Preview scan scope & .cmignore without consuming tokens (0 tokens)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   security-audit:
@@ -39,7 +46,8 @@ jobs:
       id-token: write          # Mint GCP Workload Identity Federation OIDC token
       security-events: write   # Upload SARIF v2.1.0 to GitHub Code Scanning
       actions: read            # Required by github/codeql-action/upload-sarif in private repos
-    uses: Cotomacio/codemender-enterprise-workflows/.github/workflows/codemender-reusable.yml@main
+    # Production: pin to an immutable release tag (e.g., @v1.0.0) or 40-char commit SHA
+    uses: Cotomacio/codemender-enterprise-workflows/.github/workflows/codemender-reusable.yml@v1.0.0
     with:
       gcp_project_id: ${{ vars.GCP_QUOTA_PROJECT }}
       gcp_wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
@@ -47,8 +55,14 @@ jobs:
       gcp_telemetry_bucket: ${{ vars.GCP_TELEMETRY_BUCKET }}
       scan_mode: ${{ inputs.scan_mode || 'deep' }}
       enable_autofix: ${{ inputs.enable_autofix != false }}
+      dry_run: ${{ inputs.dry_run == true }}
       fix_severities: 'CRITICAL,HIGH'
       fix_limit: '5'
+      cm_duration: '40m'
+      fix_duration: '15m'
       schedule_jitter_max_seconds: '300'
       enforce_gate: false
       upload_sarif: true
+    # Optional: pass a GitHub App installation token so remediation PRs trigger required downstream CI checks
+    # secrets:
+    #   pr_token: ${{ secrets.CODEMENDER_APP_TOKEN }}

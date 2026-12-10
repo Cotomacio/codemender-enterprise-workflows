@@ -3,13 +3,20 @@ name: CodeMender — Pull Request Security Gate (Diff Mode)
 # =============================================================================
 # Caller Workflow Template (Copy into application repositories)
 # =============================================================================
-# Runs a fast `--diff` scan on Pull Requests targeting `main`, analyzing only
-# modified files and their 1-hop callers/callees. Blocks the PR (fail-closed)
-# if new CRITICAL or HIGH vulnerabilities are introduced or if the scan errors.
+# Runs a fast `--diff` scan on non-draft Pull Requests targeting `main`/`master`,
+# analyzing modified files and adaptive 1-hop callers/callees. Blocks the PR
+# (fail-closed) if new CRITICAL or HIGH vulnerabilities are introduced, if the
+# scan is truncated (`--fail-on-truncation`), or if the scan errors.
 #
 # Least-Privilege Security Note:
 #   Because `enable_autofix` is `false` on PR gates, this workflow grants ONLY
-#   `contents: read` and `pull-requests: read` to `GITHUB_TOKEN`.
+#   `contents: read` and `pull-requests: read` to `GITHUB_TOKEN`. Inline file
+#   annotations are emitted automatically with zero extra permissions.
+#   (Upgrade `pull-requests: write` only if enabling `post_pr_comment: true`.)
+#
+# Supply-Chain Governance Note:
+#   Pin `uses:` to an immutable release tag (e.g., `@v1.0.0`) or 40-char commit
+#   SHA, and enforce via GitHub Organization Required Workflows / Rulesets.
 # =============================================================================
 
 on:
@@ -17,16 +24,24 @@ on:
     branches:
       - main
       - master
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
 
 jobs:
   pr-security-gate:
+    # Skip Draft PRs to preserve developer velocity and Gemini Enterprise quota
+    if: ${{ !github.event.pull_request.draft }}
     permissions:
       contents: read           # Read-only checkout for PR delta scan (no branch write access)
-      pull-requests: read      # Read-only PR metadata
+      pull-requests: read      # Read-only PR metadata (set write only if post_pr_comment: true)
       id-token: write          # Mint GCP Workload Identity Federation OIDC token
-      security-events: write   # Upload SARIF v2.1.0 annotations to the Pull Request
+      security-events: write   # Upload SARIF v2.1.0 annotations & query dismissed alerts
       actions: read            # Required by github/codeql-action/upload-sarif in private repos
-    uses: Cotomacio/codemender-enterprise-workflows/.github/workflows/codemender-reusable.yml@main
+    # Production: pin to an immutable release tag (e.g., @v1.0.0) or 40-char commit SHA
+    uses: Cotomacio/codemender-enterprise-workflows/.github/workflows/codemender-reusable.yml@v1.0.0
     with:
       gcp_project_id: ${{ vars.GCP_QUOTA_PROJECT }}
       gcp_wif_provider: ${{ vars.GCP_WIF_PROVIDER }}
@@ -35,5 +50,9 @@ jobs:
       scan_mode: 'diff'
       enable_autofix: false
       fix_severities: 'CRITICAL,HIGH'
+      cm_duration: '20m'
+      diff_workers: '8'
+      diff_max_neighbors: 'auto'
+      fail_on_truncation: true
       enforce_gate: true
       upload_sarif: true
