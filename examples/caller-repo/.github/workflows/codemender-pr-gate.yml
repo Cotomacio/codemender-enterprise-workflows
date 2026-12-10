@@ -8,11 +8,15 @@ name: CodeMender — Pull Request Security Gate (Diff Mode)
 # (fail-closed) if new CRITICAL or HIGH vulnerabilities are introduced, if the
 # scan is truncated (`--fail-on-truncation`), or if the scan errors.
 #
-# Least-Privilege Security Note:
-#   Because `enable_autofix` is `false` on PR gates, this workflow grants ONLY
-#   `contents: read` and `pull-requests: read` to `GITHUB_TOKEN`. Inline file
-#   annotations are emitted automatically with zero extra permissions.
-#   (Upgrade `pull-requests: write` only if enabling `post_pr_comment: true`.)
+# Stacked Fix PR Mode (Fast MTTR for Internal Org Repos):
+#   When `pr_autofix_stacked_pr: true`, failing same-repo PRs with CRITICAL
+#   findings automatically run `cm fix` and open a stacked remediation PR
+#   targeting the developer's PR branch (never pushing directly to their branch;
+#   external forks are always skipped). The original PR remains blocked until
+#   the developer reviews and merges the stacked fix PR.
+#
+#   For strict read-only PR gates, set `pr_autofix_stacked_pr: false` and
+#   downgrade `contents: read` and `pull-requests: read` below.
 #
 # Supply-Chain Governance Note:
 #   Pin `uses:` to an immutable release tag (e.g., `@v1.0.0`) or 40-char commit
@@ -35,8 +39,8 @@ jobs:
     # Skip Draft PRs to preserve developer velocity and Gemini Enterprise quota
     if: ${{ !github.event.pull_request.draft }}
     permissions:
-      contents: read           # Read-only checkout for PR delta scan (no branch write access)
-      pull-requests: read      # Read-only PR metadata (set write only if post_pr_comment: true)
+      contents: write          # Push stacked fix branch (`codemender/fix-pr-<N>`) on same-repo CRITICAL findings (set `read` if pr_autofix_stacked_pr: false)
+      pull-requests: write     # Open stacked fix PR & post pinned link comment (set `read` if pr_autofix_stacked_pr: false)
       id-token: write          # Mint GCP Workload Identity Federation OIDC token
       security-events: write   # Upload SARIF v2.1.0 annotations & query dismissed alerts
       actions: read            # Required by github/codeql-action/upload-sarif in private repos
@@ -49,8 +53,12 @@ jobs:
       gcp_telemetry_bucket: ${{ vars.GCP_TELEMETRY_BUCKET }}
       scan_mode: 'diff'
       enable_autofix: false
+      pr_autofix_stacked_pr: true
+      pr_autofix_severities: 'CRITICAL'
+      pr_autofix_limit: '3'
       fix_severities: 'CRITICAL,HIGH'
       cm_duration: '20m'
+      fix_duration: '15m'
       diff_workers: '8'
       diff_max_neighbors: 'auto'
       fail_on_truncation: true

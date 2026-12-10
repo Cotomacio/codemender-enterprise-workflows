@@ -47,7 +47,10 @@ name: CodeMender Enterprise Reusable Workflow
 #   - Async Auto-PR (`enable_autofix: true`):
 #       contents: write, pull-requests: write, id-token: write,
 #       security-events: write, actions: read
-#   - PR Gate (`enable_autofix: false`):
+#   - PR Gate + Stacked Fix PR (`pr_autofix_stacked_pr: true`, same-repo PRs):
+#       contents: write, pull-requests: write, id-token: write,
+#       security-events: write, actions: read
+#   - Strict Read-Only PR Gate (`pr_autofix_stacked_pr: false`):
 #       contents: read, pull-requests: read (or write if post_pr_comment: true),
 #       id-token: write, security-events: write, actions: read
 # =============================================================================
@@ -133,9 +136,24 @@ on:
         default: 'CRITICAL,HIGH'
         type: string
       fix_limit:
-        description: 'Maximum number of findings to auto-remediate in a single run'
+        description: 'Maximum number of findings to auto-remediate in a single default-branch run'
         required: false
         default: '5'
+        type: string
+      pr_autofix_stacked_pr:
+        description: 'Opt-in: on failing same-repo Pull Requests, run cm fix on blocking findings (pr_autofix_severities, default CRITICAL) and open a stacked PR targeting the developer PR branch (requires contents: write and pull-requests: write; forks and codemender/* branches always skipped)'
+        required: false
+        default: false
+        type: boolean
+      pr_autofix_severities:
+        description: 'Comma-separated severities eligible for stacked PR autofix on pull_request runs (default: CRITICAL only for fast MTTR)'
+        required: false
+        default: 'CRITICAL'
+        type: string
+      pr_autofix_limit:
+        description: 'Maximum number of findings to auto-remediate in a single PR stacked-fix run (keeps PR gate latency bounded)'
+        required: false
+        default: '3'
         type: string
       deep_workers:
         description: 'Number of concurrent workers for deep scan mode (--deep-workers, 1-16)'
@@ -250,6 +268,9 @@ jobs:
       ENABLE_AUTOFIX: ${{ inputs.enable_autofix }}
       FIX_SEVERITIES: ${{ inputs.fix_severities }}
       FIX_LIMIT: ${{ inputs.fix_limit }}
+      PR_AUTOFIX_STACKED_PR: ${{ inputs.pr_autofix_stacked_pr }}
+      PR_AUTOFIX_SEVERITIES: ${{ inputs.pr_autofix_severities }}
+      PR_AUTOFIX_LIMIT: ${{ inputs.pr_autofix_limit }}
       DEEP_WORKERS: ${{ inputs.deep_workers }}
       DIFF_WORKERS: ${{ inputs.diff_workers }}
       DIFF_MAX_NEIGHBORS: ${{ inputs.diff_max_neighbors }}
@@ -300,16 +321,16 @@ jobs:
             echo "::error title=Invalid Scan Path::scan_path must be '.' or a safe relative path without leading '-', '/', or '..'."
             exit 1
           fi
-          if [[ ! "$FIX_LIMIT" =~ ^[0-9]+$ ]] || [[ ! "$DEEP_WORKERS" =~ ^[0-9]+$ ]] || [[ ! "$DIFF_WORKERS" =~ ^[0-9]+$ ]] || [[ ! "$JITTER_MAX_SECONDS" =~ ^[0-9]+$ ]]; then
-            echo "::error title=Invalid Numeric Input::fix_limit, deep_workers, diff_workers, and schedule_jitter_max_seconds must be non-negative integers."
+          if [[ ! "$FIX_LIMIT" =~ ^[0-9]+$ ]] || [[ ! "$PR_AUTOFIX_LIMIT" =~ ^[0-9]+$ ]] || [[ ! "$DEEP_WORKERS" =~ ^[0-9]+$ ]] || [[ ! "$DIFF_WORKERS" =~ ^[0-9]+$ ]] || [[ ! "$JITTER_MAX_SECONDS" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Invalid Numeric Input::fix_limit, pr_autofix_limit, deep_workers, diff_workers, and schedule_jitter_max_seconds must be non-negative integers."
             exit 1
           fi
           if [[ ! "$DIFF_MAX_NEIGHBORS" =~ ^(auto|[0-9]+)$ ]]; then
             echo "::error title=Invalid Neighbor Cap::diff_max_neighbors must be 'auto' or a non-negative integer."
             exit 1
           fi
-          if [[ ! "$FIX_SEVERITIES" =~ ^[A-Za-z,\ ]+$ ]]; then
-            echo "::error title=Invalid Fix Severities::fix_severities must be a comma-separated list of severity names (e.g., CRITICAL,HIGH)."
+          if [[ ! "$FIX_SEVERITIES" =~ ^[A-Za-z,\ ]+$ ]] || [[ ! "$PR_AUTOFIX_SEVERITIES" =~ ^[A-Za-z,\ ]+$ ]]; then
+            echo "::error title=Invalid Fix Severities::fix_severities and pr_autofix_severities must be comma-separated severity names (e.g., CRITICAL,HIGH)."
             exit 1
           fi
           if [[ ! "$CM_VERSION" =~ ^[a-zA-Z0-9._-]+$ ]]; then
@@ -868,18 +889,41 @@ jobs:
 
       - name: Autonomous Remediation (cm fix -> Atomic Commits)
         id: autofix
-        # Strictly restrict autofix to the repository's default branch (never pull_request or feature-branch dispatch),
-        # and skip if cm find already exhausted its execution budget (exit code 50).
-        if: ${{ env.ENABLE_AUTOFIX == 'true' && env.DRY_RUN != 'true' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', env.DEFAULT_BRANCH) && steps.scan.outputs.scan_exit_code == '0' && steps.triage.outputs.high_critical != '0' && steps.triage.outputs.high_critical != '' }}
+        # Allowed in two strictly bounded modes:
+        #   1) Default-branch async audits (enable_autofix: true, refs/heads/<default_branch>)
+        #   2) Opt-in same-repo PR stacked-fix mode (pr_autofix_stacked_pr: true; forks and codemender/* branches always excluded)
+        if: >-
+          ${{
+            env.DRY_RUN != 'true' &&
+            steps.scan.outputs.scan_exit_code == '0' &&
+            steps.triage.outputs.high_critical != '0' &&
+            steps.triage.outputs.high_critical != '' &&
+            (
+              (env.ENABLE_AUTOFIX == 'true' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', env.DEFAULT_BRANCH)) ||
+              (env.PR_AUTOFIX_STACKED_PR == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'codemender/'))
+            )
+          }}
+        env:
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -uo pipefail
           git -c core.hooksPath=/dev/null config user.name "CodeMender Security Bot"
           git -c core.hooksPath=/dev/null config user.email "codemender-bot@users.noreply.github.com"
 
-          # Extract up to $FIX_LIMIT blocking target findings (prioritizing CRITICAL)
-          jq -r --argjson limit "${FIX_LIMIT:-5}" '
-            map(select(.is_target == true)) |
-            sort_by(if .effective_severity == "CRITICAL" then 0 else 1 end) |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            EFFECTIVE_FIX_SEVS="${PR_AUTOFIX_SEVERITIES:-CRITICAL}"
+            EFFECTIVE_FIX_LIMIT="${PR_AUTOFIX_LIMIT:-3}"
+          else
+            EFFECTIVE_FIX_SEVS="${FIX_SEVERITIES:-CRITICAL,HIGH}"
+            EFFECTIVE_FIX_LIMIT="${FIX_LIMIT:-5}"
+          fi
+
+          # Extract up to $EFFECTIVE_FIX_LIMIT blocking target findings matching allowed severities (prioritizing CRITICAL)
+          jq -r --arg sevs "$EFFECTIVE_FIX_SEVS" --argjson limit "${EFFECTIVE_FIX_LIMIT:-3}" '
+            ($sevs | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_upcase)) as $allowed |
+            map(select(.is_target == true and (.effective_severity as $sev | ($allowed | index($sev)) != null))) |
+            sort_by(if .effective_severity == "CRITICAL" then 0 elif .effective_severity == "HIGH" then 1 else 2 end) |
             .[:$limit][] |
             [
               (.id | gsub("[\\r\\n\\t]+"; "")),
@@ -890,6 +934,18 @@ jobs:
             ] | @tsv
           ' "$RUNNER_TEMP/codemender-triaged.json" > "$RUNNER_TEMP/findings.tsv"
 
+          # On pull_request stacked-fix runs, checkout the exact PR head commit (PR_HEAD_SHA) instead of the
+          # synthetic refs/pull/<N>/merge commit so the stacked PR targeting PR_HEAD_REF contains ONLY clean fix commits.
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -s "$RUNNER_TEMP/findings.tsv" ]; then
+            if [ -n "${PR_HEAD_SHA:-}" ] && git -c core.hooksPath=/dev/null cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              echo "Checking out PR head commit ${PR_HEAD_SHA} (${PR_HEAD_REF}) for clean stacked-fix commits..."
+              git -c core.hooksPath=/dev/null checkout --detach "$PR_HEAD_SHA"
+            else
+              echo "::warning title=Stacked PR Head Unavailable::Could not resolve PR head commit ${PR_HEAD_SHA:-<empty>} locally; skipping PR autofix."
+              : > "$RUNNER_TEMP/findings.tsv"
+            fi
+          fi
+
           FIX_ARGS=("--yes" "--bypass-warning")
           if [ "$CM_SANDBOX" = "true" ]; then
             FIX_ARGS+=("--sandbox=true")
@@ -899,7 +955,8 @@ jobs:
           if [ -n "${CM_MODEL_INPUT:-}" ]; then
             FIX_ARGS+=("--model=${CM_MODEL_INPUT}" "--force-model")
           fi
-          if [ "$TRUST_REPO_INSTRUCTIONS" = "true" ]; then
+          # --trust-repo-instructions (AGENTS.md) is permanently forbidden on pull_request events
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$TRUST_REPO_INSTRUCTIONS" = "true" ]; then
             FIX_ARGS+=("--trust-repo-instructions")
           fi
 
@@ -938,7 +995,7 @@ jobs:
                 echo "::error title=Blocked Sensitive Patch::cm fix for $FID attempted to modify protected path(s): $BLOCKED_PATH. Reverting patch."
                 SKIPPED_LIST="${SKIPPED_LIST}- **[\`${FSEV}\` | \`${FCWE}\`]** \`${FID}\` (\`${FLOC}\`): ${FTITLE} _(blocked: touched protected path)_"$'\n'
                 git -c core.hooksPath=/dev/null checkout HEAD -- . 2>/dev/null || true
-                git -c core.hooksPath=/dev/null clean -fd 2>/dev/null || true
+                git -c core.hooksPath=/dev/null clean -fd -e .cm_project -e .codemender 2>/dev/null || true
                 continue
               fi
 
@@ -954,12 +1011,12 @@ jobs:
                 fi
               fi
               git -c core.hooksPath=/dev/null checkout HEAD -- . 2>/dev/null || true
-              git -c core.hooksPath=/dev/null clean -fd 2>/dev/null || true
+              git -c core.hooksPath=/dev/null clean -fd -e .cm_project -e .codemender 2>/dev/null || true
             else
               echo "::warning::CodeMender could not auto-generate a verified patch for $FID; skipping."
               SKIPPED_LIST="${SKIPPED_LIST}- **[\`${FSEV}\` | \`${FCWE}\`]** \`${FID}\` (\`${FLOC}\`): ${FTITLE} _(no verified patch generated)_"$'\n'
               git -c core.hooksPath=/dev/null checkout HEAD -- . 2>/dev/null || true
-              git -c core.hooksPath=/dev/null clean -fd 2>/dev/null || true
+              git -c core.hooksPath=/dev/null clean -fd -e .cm_project -e .codemender 2>/dev/null || true
             fi
           done < "$RUNNER_TEMP/findings.tsv"
 
@@ -1126,17 +1183,41 @@ jobs:
           retention-days: 30
 
       - name: Open Autonomous Remediation Pull Request
-        if: ${{ env.ENABLE_AUTOFIX == 'true' && env.DRY_RUN != 'true' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', env.DEFAULT_BRANCH) && steps.autofix.outputs.fixed_count != '0' && steps.autofix.outputs.fixed_count != '' }}
+        id: open_pr
+        if: >-
+          ${{
+            env.DRY_RUN != 'true' &&
+            steps.autofix.outputs.fixed_count != '0' &&
+            steps.autofix.outputs.fixed_count != '' &&
+            (
+              (env.ENABLE_AUTOFIX == 'true' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', env.DEFAULT_BRANCH)) ||
+              (env.PR_AUTOFIX_STACKED_PR == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'codemender/'))
+            )
+          }}
         env:
           GH_TOKEN: ${{ secrets.pr_token || github.token }}
           FIXED_COUNT: ${{ steps.autofix.outputs.fixed_count }}
           FIXED_LIST: ${{ steps.autofix.outputs.fixed_list }}
           SKIPPED_LIST: ${{ steps.autofix.outputs.skipped_list }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REF: ${{ github.head_ref }}
         run: |
           set -euo pipefail
-          BASE_BRANCH="${GITHUB_REF_NAME}"
-          PR_BRANCH="codemender/remediate-${BASE_BRANCH}-${PATH_SLUG}"
-          PR_TITLE="fix(security): CodeMender autonomous remediation (${FIXED_COUNT} finding(s))"
+          IS_STACKED_PR="false"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            if [[ ! "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ -z "${PR_HEAD_REF:-}" ] || [[ "$PR_HEAD_REF" == -* ]]; then
+              echo "::error title=Invalid PR Metadata::Cannot open stacked fix PR with invalid PR number or head ref."
+              exit 1
+            fi
+            IS_STACKED_PR="true"
+            BASE_BRANCH="${PR_HEAD_REF}"
+            PR_BRANCH="codemender/fix-pr-${PR_NUMBER}-${PATH_SLUG}"
+            PR_TITLE="fix(security): CodeMender stacked fix for PR #${PR_NUMBER} (${FIXED_COUNT} finding(s))"
+          else
+            BASE_BRANCH="${GITHUB_REF_NAME}"
+            PR_BRANCH="codemender/remediate-${BASE_BRANCH}-${PATH_SLUG}"
+            PR_TITLE="fix(security): CodeMender autonomous remediation (${FIXED_COUNT} finding(s))"
+          fi
 
           # Protect developer review commits: if an open PR on $PR_BRANCH has non-bot commits,
           # open a fresh run-scoped branch instead of force-overwriting developer work.
@@ -1146,16 +1227,23 @@ jobs:
               --jq '[.commits[].authors[]? | select(.email != "codemender-bot@users.noreply.github.com")] | length' 2>/dev/null || echo 0)
             if [ "${NON_BOT_COMMITS:-0}" -gt 0 ]; then
               echo "::warning title=Preserving Human Review Commits::Open PR #${EXISTING_PR} on ${PR_BRANCH} contains human commits; pushing new fixes to a separate branch."
-              PR_BRANCH="codemender/remediate-${BASE_BRANCH}-${PATH_SLUG}-${GITHUB_RUN_ID}"
+              PR_BRANCH="${PR_BRANCH}-${GITHUB_RUN_ID}"
               EXISTING_PR=""
             fi
           fi
 
           {
-            echo "## 🛡️ Google Cloud CodeMender — Autonomous Security Remediation"
-            echo ""
-            echo "This Pull Request was automatically generated and validated by **CodeMender** during the \`${SCAN_MODE}\` security pipeline (\`${SCAN_PATH}\`)."
-            echo "Each remediated vulnerability is isolated in its own **atomic Git commit** for granular code review and revertability."
+            if [ "$IS_STACKED_PR" = "true" ]; then
+              echo "## 🛡️ Google Cloud CodeMender — Stacked Security Remediation (for PR #${PR_NUMBER})"
+              echo ""
+              echo "This stacked Pull Request targets your feature branch (\`${BASE_BRANCH}\`) to remediate blocking \`${PR_AUTOFIX_SEVERITIES}\` finding(s) detected on **PR #${PR_NUMBER}** (\`${SCAN_PATH}\`)."
+              echo "Merging this PR into \`${BASE_BRANCH}\` applies the atomic security patch(es) and automatically re-triggers the PR Security Gate on PR #${PR_NUMBER}."
+            else
+              echo "## 🛡️ Google Cloud CodeMender — Autonomous Security Remediation"
+              echo ""
+              echo "This Pull Request was automatically generated and validated by **CodeMender** during the \`${SCAN_MODE}\` security pipeline (\`${SCAN_PATH}\`)."
+              echo "Each remediated vulnerability is isolated in its own **atomic Git commit** for granular code review and revertability."
+            fi
             echo ""
             echo "### ✅ Remediated Findings (${FIXED_COUNT})"
             printf '%s\n' "${FIXED_LIST}"
@@ -1165,9 +1253,13 @@ jobs:
             fi
             echo "---"
             echo "### 🔍 Reviewer Checklist"
-            echo "1. Review each atomic commit in the **Commits** tab to inspect the vulnerability-specific patch."
+            echo "1. Review each atomic commit in the **Commits** tab to inspect the vulnerability-specific patch and any generated regression tests."
             echo "2. Verify that all CI unit/integration tests pass on this Pull Request."
-            echo "3. Merge using **Merge Commit** or **Rebase and Merge** to preserve atomic commit history, or **Squash** per team policy."
+            if [ "$IS_STACKED_PR" = "true" ]; then
+              echo "3. Merge this stacked PR into \`${BASE_BRANCH}\` to update PR #${PR_NUMBER} and re-run the PR Security Gate."
+            else
+              echo "3. Merge using **Merge Commit** or **Rebase and Merge** to preserve atomic commit history, or **Squash** per team policy."
+            fi
             echo ""
             echo "*Workflow Run: [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})*"
           } > "$RUNNER_TEMP/pr-body.md"
@@ -1184,7 +1276,8 @@ jobs:
           # Create or update the Pull Request via official GitHub CLI (`gh`)
           if [ -n "$EXISTING_PR" ]; then
             gh pr edit "$EXISTING_PR" --repo "$GITHUB_REPOSITORY" --title "$PR_TITLE" --body-file "$RUNNER_TEMP/pr-body.md"
-            echo "Updated existing Remediation Pull Request #${EXISTING_PR}"
+            PR_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${EXISTING_PR}"
+            echo "Updated existing Remediation Pull Request #${EXISTING_PR}: ${PR_URL}"
           else
             PR_URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --title "$PR_TITLE" --body-file "$RUNNER_TEMP/pr-body.md")
             echo "Created Remediation Pull Request: ${PR_URL}"
@@ -1193,12 +1286,39 @@ jobs:
             gh pr edit "$PR_URL" --repo "$GITHUB_REPOSITORY" --add-label "security,codemender" >/dev/null 2>&1 || true
           fi
 
+          echo "pr_url=${PR_URL}" >> "$GITHUB_OUTPUT"
+
+          # For stacked PR fixes, post or update a single pinned link comment on the original developer PR
+          if [ "$IS_STACKED_PR" = "true" ]; then
+            MARKER="<!-- codemender-stacked-fix:${PATH_SLUG} -->"
+            {
+              echo "$MARKER"
+              echo "### 🛡️ CodeMender — Stacked Security Fix PR Ready"
+              echo ""
+              echo "Blocking \`${PR_AUTOFIX_SEVERITIES}\` finding(s) failed the PR Security Gate (\`${SCAN_PATH}\`). CodeMender generated **${FIXED_COUNT}** atomic fix(es) in a stacked Pull Request targeting your branch (\`${BASE_BRANCH}\`) — your branch was not modified directly:"
+              echo ""
+              echo "👉 **Review & Merge Stacked Fix PR:** ${PR_URL}"
+              echo ""
+              printf '%s\n' "${FIXED_LIST}"
+              echo "*This PR remains blocked (fail-closed) until the fix is reviewed and merged into \`${BASE_BRANCH}\`, which will automatically re-run the security gate.*"
+            } > "$RUNNER_TEMP/stacked-comment.md"
+
+            EXISTING_COMMENT_ID=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+              --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" 2>/dev/null | head -n 1 || true)
+            if [ -n "$EXISTING_COMMENT_ID" ]; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_COMMENT_ID}" -F "body=@${RUNNER_TEMP}/stacked-comment.md" >/dev/null || true
+            else
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F "body=@${RUNNER_TEMP}/stacked-comment.md" >/dev/null || true
+            fi
+          fi
+
       - name: Evaluate Security Gate & Setup Health (Fail-Closed)
         if: ${{ always() && steps.scan.conclusion != 'skipped' }}
         env:
           SCAN_EXIT_CODE: ${{ steps.scan.outputs.scan_exit_code || '1' }}
           TRIAGE_OUTCOME: ${{ steps.triage.outcome }}
           HIGH_CRITICAL_COUNT: ${{ steps.triage.outputs.high_critical || '0' }}
+          STACKED_PR_URL: ${{ steps.open_pr.outputs.pr_url || '' }}
         run: |
           set -euo pipefail
           if [ "$DRY_RUN" = "true" ]; then
@@ -1228,7 +1348,11 @@ jobs:
               exit 1
             fi
             if [ "$HIGH_CRITICAL_COUNT" -gt 0 ]; then
-              echo "::error title=Security Gate Blocked::CodeMender detected $HIGH_CRITICAL_COUNT open $FIX_SEVERITIES finding(s). Remediate or dismiss in GitHub Code Scanning."
+              if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "${STACKED_PR_URL:-}" ]; then
+                echo "::error title=Security Gate Blocked (Stacked Fix PR Ready)::CodeMender detected $HIGH_CRITICAL_COUNT open $FIX_SEVERITIES finding(s). Review and merge the stacked fix PR targeting your branch: ${STACKED_PR_URL}"
+              else
+                echo "::error title=Security Gate Blocked::CodeMender detected $HIGH_CRITICAL_COUNT open $FIX_SEVERITIES finding(s). Remediate or dismiss in GitHub Code Scanning."
+              fi
               exit 1
             fi
             echo "Security gate passed (0 open $FIX_SEVERITIES findings)."

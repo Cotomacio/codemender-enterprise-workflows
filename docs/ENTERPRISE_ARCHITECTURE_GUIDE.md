@@ -261,8 +261,11 @@ The central workflow [`.github/workflows/codemender-reusable.yml`](https://githu
 | `cm_task_agent_id` | `string` | `''` | Optional CodeMender Agent ID (`$CM_TASK_AGENT_ID`) for Task API execution & `cm health` probes |
 | `build_command` | `string` | `''` | Optional polyglot build/test verification command for `cm fix` (e.g., `go test ./...`, `npm test`) |
 | `enable_autofix` | `boolean` | `true` | Run `cm fix` and open an automated remediation Pull Request (default branch only) |
-| `fix_severities` | `string` | `'CRITICAL,HIGH'` | Severities targeted for auto-remediation and gating (reinforced by deterministic CWE floors) |
-| `fix_limit` | `string` | `'5'` | Max vulnerabilities to auto-fix per execution (bounds run time & PR size) |
+| `fix_severities` | `string` | `'CRITICAL,HIGH'` | Severities targeted for gating and default-branch auto-remediation (reinforced by deterministic CWE floors) |
+| `fix_limit` | `string` | `'5'` | Max vulnerabilities to auto-fix per default-branch execution (bounds run time & PR size) |
+| `pr_autofix_stacked_pr` | `boolean` | `false` | Opt-in: on failing same-repo PRs, run `cm fix` on `pr_autofix_severities` and open a stacked PR targeting the developer's PR branch (forks & `codemender/*` branches skipped) |
+| `pr_autofix_severities` | `string` | `'CRITICAL'` | Severities eligible for stacked PR autofix on `pull_request` runs (`CRITICAL` default keeps PR latency low) |
+| `pr_autofix_limit` | `string` | `'3'` | Max findings to patch in a single stacked PR autofix run |
 | `deep_workers` | `string` | `'8'` | Concurrent worker threads during `deep` scan (`--deep-workers`) |
 | `diff_workers` | `string` | `'8'` | Concurrent worker threads during `diff` scan (`--diff-workers`) |
 | `diff_max_neighbors` | `string` | `'auto'` | 1-hop neighbor cap in `--diff` mode (`auto` scales `10`/`3`/`0` by PR size, or integer `0`–`100`) |
@@ -283,32 +286,32 @@ The central workflow [`.github/workflows/codemender-reusable.yml`](https://githu
 
 #### 4.2 Critical Engineering Mechanisms Inside [`codemender-reusable.yml`](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml)
 
-1. **Supply-Chain Pinning & Zero Script Injection ([Lines 272–369](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L272-L369)):**
+1. **Supply-Chain Pinning & Zero Script Injection ([Lines 293–390](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L293-L390)):**
    - Every official action (`actions/checkout`, `google-github-actions/auth`, `github/codeql-action/upload-sarif`, `actions/upload-artifact`) is pinned to its **immutable 40-character Git commit SHA**.
    - Zero `${{ ... }}` expressions appear inside `run:` shell blocks. All inputs pass through `env:` and strict regex/path validation (including rejecting leading `-` or `..` in `scan_path` and passing `-- "$SCAN_PATH"`), eliminating CWE-78 script and CLI flag injection.
 
-2. **Deterministic Cron Jitter for Multi-Repository Schedules ([Lines 371–380](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L371-L380)):**
+2. **Deterministic Cron Jitter for Multi-Repository Schedules ([Lines 392–401](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L392-L401)):**
    - When multiple repositories share a monthly cron schedule (`0 6 1 * *`), triggering simultaneously can cause Gemini Enterprise API quota spikes (`429 Resource Exhausted`).
    - On `schedule` events, the workflow computes a deterministic hash of `$GITHUB_REPOSITORY` (`cksum`) modulo `schedule_jitter_max_seconds` (default `300s`), staggering starts smoothly without delaying PR gates.
 
-3. **WIF Credential Relocation, Subprocess Env Allowlist & Post-Run Shredding ([Lines 390–404](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L390-L404), [Lines 474–500](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L474-L500), [Lines 1237–1245](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1237-L1245)):**
+3. **WIF Credential Relocation, Subprocess Env Allowlist & Post-Run Shredding ([Lines 411–425](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L411-L425), [Lines 495–521](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L495-L521), [Lines 1361–1369](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1361-L1369)):**
    - Relocates `google-github-actions/auth` credentials atomically via `install -m 600` into `$RUNNER_TEMP/gcp-creds.json` so `git clean -fd` can never delete them mid-run.
    - Executes all `cm` invocations through `$RUNNER_TEMP/run-cm.sh` (`env -i` allowlist), stripping `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, `ACTIONS_RUNTIME_TOKEN`, and unrelated runner secrets from `cm` child processes.
    - Shreds temporary WIF files and `~/.config/gcloud/{access_tokens.db,credentials.db}` in an `if: ${{ always() }}` final step.
 
-4. **Pinned `v0.27.0` CLI Download, Automatic SHA-256 Enforcement, Scoped AppArmor & `chmod 555` Lockdown ([Lines 406–462](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L406-L462)):**
+4. **Pinned `v0.27.0` CLI Download, Automatic SHA-256 Enforcement, Scoped AppArmor & `chmod 555` Lockdown ([Lines 427–483](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L427-L483)):**
    - Downloads `cm-linux-amd64.zip` over TLS 1.2+ (`--proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120`, passing fallback OAuth headers via `curl -K -` stdin instead of argv).
    - Enforces `sha256sum --check --strict` automatically for the default `v0.27.0` release, locks down `$RUNNER_TEMP/cmbin` (`chmod 555`) to prevent cross-step `PATH` hijacking, and loads a binary-scoped AppArmor `userns` profile for `exebox` sandboxing on Ubuntu 24.04+.
 
-5. **Alert-Wipeout-Safe SARIF, CWE Severity Floors & Dismissed-Alert Honoring ([Lines 657–868](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L657-L868)):**
+5. **Alert-Wipeout-Safe SARIF, CWE Severity Floors & Dismissed-Alert Honoring ([Lines 678–889](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L678-L889)):**
    - Normalizes SARIF `artifactLocation.uri` and `region.startLine >= 1`, and **only uploads SARIF when `scan_exit_code == '0'`** so crashes or timeouts never auto-close existing GitHub Code Scanning alerts.
    - Enforces deterministic CWE-to-severity floors (e.g., CWE-78/89/94/95/502 → `CRITICAL`; CWE-22/77/79/287/306/611/798/918 → `HIGH`), honors native GitHub Code Scanning dismissed alerts (within `±15` lines) to prevent false-positive PR deadlocks, and emits zero-permission inline `::error file=...,line=...::` annotations on PR diffs.
 
-6. **Protected Atomic Commits & Credential-Safe `gh pr` Delivery ([Lines 869–992](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L869-L992), [Lines 1128–1194](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1128-L1194)):**
-   - Strictly restricted to the repository's default branch (`github.ref == refs/heads/<default_branch>`), bounded by per-fix `fix_duration` (`15m`) and a 65-minute wall-clock guard so verified commits and post-fix `cm stats` are never lost at `timeout-minutes: 90`.
+6. **Protected Atomic Commits, Stacked PR Remediation & Credential-Safe `gh pr` Delivery ([Lines 890–1049](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L890-L1049), [Lines 1185–1313](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1185-L1313)):**
+   - Runs in two strictly isolated modes: (a) default-branch async audits (`enable_autofix: true`, opening `codemender/remediate-<default_branch>-<path_slug>` → `main`), and (b) opt-in same-repo PR stacked fixes (`pr_autofix_stacked_pr: true`, checking out exact `PR_HEAD_SHA` so no stray `main` merge commits leak, opening `codemender/fix-pr-<N>-<path_slug>` → developer's feature branch, and posting a single pinned cross-link comment on PR `#<N>` while keeping the original PR gate fail-closed). External forks and `codemender/*` branches are strictly excluded.
    - Passes `-c core.hooksPath=/dev/null` on every Git command, blocks patches touching sensitive files (`.github/`, `.cmignore`, `CODEOWNERS`), preserves human review commits on open remediation PRs, stages safe new regression test files via `git add -A`, and pushes via `gh auth git-credential` + `--force-with-lease` (zero tokens in CLI URLs; GHES-compatible).
 
-7. **Fail-Closed Gate & Unconditional FinOps Accounting ([Lines 993–1111](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L993-L1111), [Lines 1196–1235](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1196-L1235)):**
+7. **Fail-Closed Gate & Unconditional FinOps Accounting ([Lines 1050–1168](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1050-L1168), [Lines 1315–1359](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1315-L1359)):**
    - Fails closed on **any** non-zero scan exit code (including OOM `137`, prompt-injection/general `2`, setup/IAM `10`–`40`), allowing exit `50` (duration cap) to warn only on async runs (`enforce_gate: false`) while skipping SARIF upload.
    - Always collects `cm stats --json` in the `always()` archive step so interrupted remediation runs still report full FinOps token spend.
 
@@ -449,8 +452,8 @@ jobs:
       upload_sarif: true
 ```
 
-#### 5.3 File 3: `.github/workflows/codemender-pr-gate.yml` (Fast PR Diff Gate — Read-Only)
-Placed in [`.github/workflows/codemender-pr-gate.yml`](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/examples/caller-repo/.github/workflows/codemender-pr-gate.yml). Runs on every non-draft Pull Request targeting `main` or `master` (skipping docs-only PRs) with **strict read-only repository permissions (`contents: read`, `pull-requests: read`)**, using `--diff` mode with adaptive `--diff-max-neighbors` and `--fail-on-truncation` (`enforce_gate: true`, fail-closed):
+#### 5.3 File 3: `.github/workflows/codemender-pr-gate.yml` (Fast PR Diff Gate + Optional Stacked Fix PR)
+Placed in [`.github/workflows/codemender-pr-gate.yml`](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/examples/caller-repo/.github/workflows/codemender-pr-gate.yml). Runs on every non-draft Pull Request targeting `main` or `master` (skipping docs-only PRs), using `--diff` mode with adaptive `--diff-max-neighbors` and `--fail-on-truncation` (`enforce_gate: true`, fail-closed). With `pr_autofix_stacked_pr: true`, failing same-repo PRs with `CRITICAL` findings automatically generate a **stacked remediation PR** (`codemender/fix-pr-<N>-<path_slug>`) targeting the developer's feature branch—never mutating their branch directly, skipping forks, and leaving the original PR gate fail-closed until the developer reviews and merges the stacked fix PR (which automatically re-triggers the gate). Strict read-only repos can set `pr_autofix_stacked_pr: false` and keep `contents: read` / `pull-requests: read`:
 
 ```yaml
 name: CodeMender — Pull Request Security Gate (Diff Mode)
@@ -470,8 +473,8 @@ jobs:
   pr-security-gate:
     if: ${{ !github.event.pull_request.draft }}
     permissions:
-      contents: read           # Read-only checkout for PR delta scan (no branch write access)
-      pull-requests: read      # Read-only PR metadata (set write only if post_pr_comment: true)
+      contents: write          # Push stacked fix branch (`codemender/fix-pr-<N>`) on same-repo CRITICAL findings (set `read` if pr_autofix_stacked_pr: false)
+      pull-requests: write     # Open stacked fix PR & post pinned link comment (set `read` if pr_autofix_stacked_pr: false)
       id-token: write          # Mint GCP Workload Identity Federation OIDC token
       security-events: write   # Upload SARIF v2.1.0 annotations & query dismissed alerts
       actions: read            # Required by github/codeql-action/upload-sarif in private repos
@@ -483,8 +486,12 @@ jobs:
       gcp_telemetry_bucket: ${{ vars.GCP_TELEMETRY_BUCKET }}
       scan_mode: 'diff'
       enable_autofix: false
+      pr_autofix_stacked_pr: true
+      pr_autofix_severities: 'CRITICAL'
+      pr_autofix_limit: '3'
       fix_severities: 'CRITICAL,HIGH'
       cm_duration: '20m'
+      fix_duration: '15m'
       diff_workers: '8'
       diff_max_neighbors: 'auto'
       fail_on_truncation: true
@@ -638,13 +645,13 @@ Enterprise organizations frequently require strict guarantees regarding source c
 ### 3.3 Untrusted Code Execution Isolation, Ephemeral Runner Hardening & CodeMender `v0.27.0` Controls
 
 During `cm find` and `cm fix`, CodeMender may inspect source files and optionally execute build/test verification commands. To isolate untrusted Pull Requests and leverage **CodeMender `v0.25.0`–`v0.27.0`** capabilities:
-1. **Ephemeral VM Isolation & `on: pull_request`:** PR gates run strictly on `on: pull_request` (never `pull_request_target`) inside single-use `ubuntu-24.04` VMs (or ephemeral GKE ARC pods) with read-only `contents: read` permissions.
-2. **Allowlisted Subprocess Env (`env -i`) & Default-On OS Sandbox (`cm_sandbox: true`, `v0.27.0`):** Every `cm` command executes via `$RUNNER_TEMP/run-cm.sh` ([Lines 474–500](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L474-L500)), stripping `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and unrelated runner tokens, while locking `$RUNNER_TEMP/cmbin` (`chmod 555`). On Ubuntu 24.04+ runners enforcing `kernel.apparmor_restrict_unprivileged_userns=1`, the workflow automatically installs a binary-scoped AppArmor profile granting `userns` **strictly to the SHA-256-verified `cm` binary** ([Lines 445–457](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L445-L457)), enabling full `v0.25.0`/`v0.27.0` `exebox` OS sandboxing (read-only VCS metadata, runtime dependency envs, auto-executing build configs, and credential-env stripping) without weakening host-wide AppArmor protections.
-3. **Untrusted Config & `.cmignore` Isolation (`v0.23.0+`):** Enforces `CM_IGNORE_PROJECT_CONFIG: 'true'` ([Line 239](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L239)), purges `.cm_project`/`.codemender`/`.exploit` ([Line 468](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L468)), and swaps in the reviewed base-branch `.cmignore` on `pull_request` gates ([Lines 543–560](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L543-L560)).
-4. **Full Git Hook Suppression & Protected-Path Patch Guard:** Every Git invocation passes `-c core.hooksPath=/dev/null` (blocking `pre-commit`, `post-commit`, `post-checkout`, and `pre-push` hooks), and `cm fix` rejects any patch touching `.github/`, `.cmignore`, or `CODEOWNERS` ([Lines 934–943](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L934-L943)). `cm fix --trust-repo-instructions` (`AGENTS.md`) remains **OFF** by default and permanently forbidden on PRs.
+1. **Ephemeral VM Isolation & `on: pull_request`:** PR gates run strictly on `on: pull_request` (never `pull_request_target`) inside single-use `ubuntu-24.04` VMs (or ephemeral GKE ARC pods). Strict read-only PR gates use `contents: read`; opt-in stacked fix PRs (`pr_autofix_stacked_pr: true`) are hard-restricted to same-repo PRs (forks and `codemender/*` branches are excluded) and never expose `GITHUB_TOKEN` to `cm`.
+2. **Allowlisted Subprocess Env (`env -i`) & Default-On OS Sandbox (`cm_sandbox: true`, `v0.27.0`):** Every `cm` command executes via `$RUNNER_TEMP/run-cm.sh` ([Lines 495–521](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L495-L521)), stripping `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and unrelated runner tokens, while locking `$RUNNER_TEMP/cmbin` (`chmod 555`). On Ubuntu 24.04+ runners enforcing `kernel.apparmor_restrict_unprivileged_userns=1`, the workflow automatically installs a binary-scoped AppArmor profile granting `userns` **strictly to the SHA-256-verified `cm` binary** ([Lines 466–478](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L466-L478)), enabling full `v0.25.0`/`v0.27.0` `exebox` OS sandboxing (read-only VCS metadata, runtime dependency envs, auto-executing build configs, and credential-env stripping) without weakening host-wide AppArmor protections.
+3. **Untrusted Config & `.cmignore` Isolation (`v0.23.0+`):** Enforces `CM_IGNORE_PROJECT_CONFIG: 'true'` ([Line 257](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L257)), purges `.cm_project`/`.codemender`/`.exploit` ([Line 489](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L489)), and swaps in the reviewed base-branch `.cmignore` on `pull_request` gates ([Lines 564–581](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L564-L581)).
+4. **Full Git Hook Suppression & Protected-Path Patch Guard:** Every Git invocation passes `-c core.hooksPath=/dev/null` (blocking `pre-commit`, `post-commit`, `post-checkout`, and `pre-push` hooks), and `cm fix` rejects any patch touching `.github/`, `.cmignore`, or `CODEOWNERS` ([Lines 991–1000](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L991-L1000)). `cm fix --trust-repo-instructions` (`AGENTS.md`) remains **OFF** by default and permanently forbidden on PRs.
 5. **Split Duration Budgets (`40m` / `15m`), Truncation Fail-Closed & Exit Code `2`/`10`–`50`/`137` Handling:** Uses `CM_STALL_DETECTION: 'on'`, `--fail-on-truncation`, adaptive `--diff-max-neighbors`, a 65-minute autofix wall-clock guard, redacted `cm support-bundle --skip-health` archiving, and alert-wipeout-safe SARIF upload (`scan_exit_code == '0'`).
 6. **Agent IAM Authorization (`roles/aiplatform.agentsUser`) & Dec 7, 2026 IAM Clarification:** `setup-enterprise-wif-and-gcs.sh` binds `roles/aiplatform.agentsUser` alongside `roles/aiplatform.user`; removal of Memory Bank and Sessions permissions from `roles/aiplatform.user` does not affect CodeMender.
-7. **Post-Run Credential Shredding:** The final step ([Lines 1237–1245](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1237-L1245)) deletes `$RUNNER_TEMP/gcp-creds.json`, `application_default_credentials.json`, and gcloud SQLite token caches (`access_tokens.db`, `credentials.db`).
+7. **Post-Run Credential Shredding:** The final step ([Lines 1361–1369](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1361-L1369)) deletes `$RUNNER_TEMP/gcp-creds.json`, `application_default_credentials.json`, and gcloud SQLite token caches (`access_tokens.db`, `credentials.db`).
 
 #### Empirical A/B Benchmark Results (`Cotomacio/team-a-payments`, `cm v0.27.0`, `ubuntu-24.04`)
 
@@ -674,7 +681,7 @@ During `cm find` and `cm fix`, CodeMender may inspect source files and optionall
 | :--- | :--- | :--- |
 | **Operational Footprint** | **Zero always-on GCP compute** (WIF + GCS + optional BigQuery External Table). | 3 Cloud Run services + Cloud Run Job + Firestore + Secret Manager + custom polyglot Docker image. |
 | **Org-Wide Rollout** | **Native multi-repo** via 1 central `workflow_call` + Organization Variables + zero static GitHub PATs. | Single-repo per deployment (`--repo`) using a repo-scoped fine-grained GitHub PAT in Secret Manager. |
-| **Developer Workflow & `cm verify`** | Fail-closed PR gate + inline diff annotations + native GitHub Code Scanning dismissals + atomic Auto-PRs (`cm verify` intentionally omitted on bare runners). | Interactive PR ChatOps (`/verify`, `/fix`, `/approve`, `/dismiss [CATEGORY]`, `/cancel`) inside a pre-built polyglot container via `pull_request_target` relay. |
+| **Developer Workflow & `cm verify`** | Fail-closed PR gate + inline diff annotations + native GitHub Code Scanning dismissals + opt-in **Stacked Fix PR** on `CRITICAL` PR findings + monthly atomic Auto-PRs (`cm verify` intentionally omitted on bare runners). | Interactive PR ChatOps (`/verify`, `/fix`, `/approve`, `/dismiss [CATEGORY]`, `/cancel`) inside a pre-built polyglot container via `pull_request_target` relay. |
 | **100k+ File Monorepos** | Supports subdirectory matrix via `scan_path` slug isolation; bounded by runner RAM/timeout. | Purpose-built 3-stage parallel Cloud Run Job sharding (`8 vCPU / 32 GiB`), sparse checkout & GCS profile cache. |
 | **Best Fit** | Standard microservices, rapid org-wide DevSecOps rollout, minimal infra toil, WORM FinOps/ASPM (**Wiz**). | Mega-monorepos (10k–140k+ files), interactive `/verify` ChatOps in build containers, or private on-prem Git over Interconnect without GHA ARC. |
 
@@ -684,7 +691,7 @@ During `cm find` and `cm fix`, CodeMender may inspect source files and optionall
 
 In enterprises where `main` is protected by **GitHub Repository Rulesets** requiring status checks (unit tests, SAST) to pass before merging:
 - **Known GitHub Actions Platform Behavior:** By default, branches pushed and Pull Requests opened using the built-in `secrets.GITHUB_TOKEN` **do not trigger downstream `on: pull_request` workflows** (a GitHub anti-recursion safeguard).
-- **Enterprise Solution Built Into `codemender-reusable.yml`:** The reusable workflow supports an optional `secrets.pr_token` secret ([Lines 219–221](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L219-L221), [Line 1131](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1131)). Organizations can pass a **GitHub App Installation Token** via `secrets: pr_token: ${{ secrets.CODEMENDER_APP_TOKEN }}`. Pull Requests opened with a GitHub App token automatically trigger all required CI status checks and push via `gh auth git-credential` (never exposing the token in `git push` CLI arguments).
+- **Enterprise Solution Built Into `codemender-reusable.yml`:** The reusable workflow supports an optional `secrets.pr_token` secret ([Lines 237–239](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L237-L239), [Line 1198](https://github.com/Cotomacio/codemender-enterprise-workflows/blob/main/.github/workflows/codemender-reusable.yml#L1198)). Organizations can pass a **GitHub App Installation Token** via `secrets: pr_token: ${{ secrets.CODEMENDER_APP_TOKEN }}`. Pull Requests opened with a GitHub App token automatically trigger all required CI status checks and push via `gh auth git-credential` (never exposing the token in `git push` CLI arguments). *(Note: for Stacked Fix PRs on failing PRs, merging the stacked PR into the feature branch is performed by a human developer, which naturally re-triggers the original PR's security gate even with the default `GITHUB_TOKEN`.)*
 
 ---
 
