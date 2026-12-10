@@ -88,9 +88,9 @@ on:
         default: 'global'
         type: string
       cm_model:
-        description: 'Optional Gemini model override (e.g., gemini-4-hydrogen, gemini-4-neon, gemini-4-carbon, gemini-3.8-flash; leave empty for CLI default)'
+        description: 'Gemini model override (default: gemini-4-hydrogen based on speed/token/recall benchmarks; supports gemini-4-neon, gemini-4-carbon, gemini-3.8-flash)'
         required: false
-        default: ''
+        default: 'gemini-4-hydrogen'
         type: string
       cm_duration:
         description: 'Maximum wall-clock execution duration for cm find ($CM_DURATION, e.g., 40m, 20m, or 0 for unlimited; v0.22.0+)'
@@ -188,19 +188,24 @@ on:
         default: false
         type: boolean
       cm_sandbox:
-        description: 'Enable CodeMender v0.27.0 OS-level sandbox (exebox). Set true to test/enforce nested OS sandboxing on runners supporting user namespaces'
+        description: 'Enable CodeMender v0.27.0 OS-level sandbox (exebox) with automatic binary-scoped AppArmor userns profile on Ubuntu 24.04+'
         required: false
-        default: false
+        default: true
         type: boolean
       enable_bash:
-        description: 'Enable run_command (--enable-bash) inside --deep scan workers (cuts peak RAM 88-95% via git grep/rg; recommended alongside cm_sandbox: true)'
+        description: 'Opt-in: enable run_command (--enable-bash) inside --deep scan workers (cuts peak RAM 88-95% on large/monorepo repositories)'
         required: false
         default: false
         type: boolean
       verify_findings:
-        description: 'Run cm verify (--skip-toolchain-check) on target findings to confirm exploitability before gating or auto-fixing'
+        description: 'Opt-in: run cm verify (--skip-toolchain-check) on target findings before gating or auto-fixing (recommended for async audits only)'
         required: false
         default: false
+        type: boolean
+      skip_exploit_verification:
+        description: 'When verify_findings is true, pass --skip-exploit-verification (recommended on bare runners without full app runtime dependencies)'
+        required: false
+        default: true
         type: boolean
       trust_repo_instructions:
         description: 'Opt-in: pass --trust-repo-instructions (AGENTS.md) to cm fix on trusted first-party default-branch runs only (always ignored on PRs)'
@@ -268,6 +273,7 @@ jobs:
       CM_SANDBOX: ${{ inputs.cm_sandbox }}
       ENABLE_BASH: ${{ inputs.enable_bash }}
       VERIFY_FINDINGS: ${{ inputs.verify_findings }}
+      SKIP_EXPLOIT_VERIFICATION: ${{ inputs.skip_exploit_verification }}
       TRUST_REPO_INSTRUCTIONS: ${{ inputs.trust_repo_instructions }}
       GCS_TELEMETRY_BUCKET: ${{ inputs.gcp_telemetry_bucket }}
       CM_VERSION: ${{ inputs.cm_version }}
@@ -765,6 +771,9 @@ jobs:
           if [ "$VERIFY_FINDINGS" = "true" ] && [ "$SCAN_EXIT_CODE" = "0" ]; then
             echo "Running cm verify (--skip-toolchain-check) on target findings..."
             VERIFY_ARGS=("--skip-toolchain-check" "--yes" "--bypass-warning")
+            if [ "$SKIP_EXPLOIT_VERIFICATION" = "true" ]; then
+              VERIFY_ARGS+=("--skip-exploit-verification")
+            fi
             if [ "$CM_SANDBOX" = "true" ]; then
               VERIFY_ARGS+=("--sandbox=true")
             else
