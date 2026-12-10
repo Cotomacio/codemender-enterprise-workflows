@@ -98,7 +98,7 @@ on:
         default: '40m'
         type: string
       fix_duration:
-        description: 'Maximum wall-clock execution duration per cm fix / cm verify invocation (e.g., 15m, 10m; prevents job timeout cliff)'
+        description: 'Maximum wall-clock execution duration per cm fix invocation (e.g., 15m, 10m; prevents job timeout cliff)'
         required: false
         default: '15m'
         type: string
@@ -197,16 +197,6 @@ on:
         required: false
         default: false
         type: boolean
-      verify_findings:
-        description: 'Opt-in: run cm verify (--skip-toolchain-check) on target findings before gating or auto-fixing (recommended for async audits only)'
-        required: false
-        default: false
-        type: boolean
-      skip_exploit_verification:
-        description: 'When verify_findings is true, pass --skip-exploit-verification (recommended on bare runners without full app runtime dependencies)'
-        required: false
-        default: true
-        type: boolean
       trust_repo_instructions:
         description: 'Opt-in: pass --trust-repo-instructions (AGENTS.md) to cm fix on trusted first-party default-branch runs only (always ignored on PRs)'
         required: false
@@ -272,8 +262,6 @@ jobs:
       DRY_RUN: ${{ inputs.dry_run }}
       CM_SANDBOX: ${{ inputs.cm_sandbox }}
       ENABLE_BASH: ${{ inputs.enable_bash }}
-      VERIFY_FINDINGS: ${{ inputs.verify_findings }}
-      SKIP_EXPLOIT_VERIFICATION: ${{ inputs.skip_exploit_verification }}
       TRUST_REPO_INSTRUCTIONS: ${{ inputs.trust_repo_instructions }}
       GCS_TELEMETRY_BUCKET: ${{ inputs.gcp_telemetry_bucket }}
       CM_VERSION: ${{ inputs.cm_version }}
@@ -666,7 +654,7 @@ jobs:
             "$RUNNER_TEMP/run-cm.sh" support-bundle --skip-health -o "$RUNNER_TEMP/cm-support-bundle.tar.gz" 2>/dev/null || true
           fi
 
-      - name: Export Reports, Verify Findings & Triage
+      - name: Export Reports & Triage
         id: triage
         if: ${{ always() && steps.scan.conclusion != 'skipped' && env.DRY_RUN != 'true' }}
         env:
@@ -766,36 +754,6 @@ jobs:
               }
             )
           ' "$RUNNER_TEMP/codemender-open.json" > "$RUNNER_TEMP/codemender-triaged.json"
-
-          # Optional opt-in exploitability confirmation (cm verify --skip-toolchain-check)
-          if [ "$VERIFY_FINDINGS" = "true" ] && [ "$SCAN_EXIT_CODE" = "0" ]; then
-            echo "Running cm verify (--skip-toolchain-check) on target findings..."
-            VERIFY_ARGS=("--skip-toolchain-check" "--yes" "--bypass-warning")
-            if [ "$SKIP_EXPLOIT_VERIFICATION" = "true" ]; then
-              VERIFY_ARGS+=("--skip-exploit-verification")
-            fi
-            if [ "$CM_SANDBOX" = "true" ]; then
-              VERIFY_ARGS+=("--sandbox=true")
-            else
-              VERIFY_ARGS+=("--sandbox=false")
-            fi
-            if [ -n "${CM_MODEL_INPUT:-}" ]; then
-              VERIFY_ARGS+=("--model=${CM_MODEL_INPUT}" "--force-model")
-            fi
-            jq -r '.[] | select(.is_target == true) | .id' "$RUNNER_TEMP/codemender-triaged.json" | while read -r VFID; do
-              [ -z "$VFID" ] && continue
-              if [[ ! "$VFID" =~ ^[a-zA-Z0-9_.:-]+$ ]]; then continue; fi
-              echo "Verifying finding $VFID..."
-              CM_CMD_DURATION="${FIX_DURATION_INPUT}" "$RUNNER_TEMP/run-cm.sh" verify "$VFID" "${VERIFY_ARGS[@]}" < /dev/null || true
-            done
-            # Refresh OPEN findings after verify (cm verify marks unexploitable findings DISMISSED)
-            if "$RUNNER_TEMP/run-cm.sh" report --format=json --status=OPEN > "$RUNNER_TEMP/codemender-open-postverify.json" 2>/dev/null && jq -e '.' "$RUNNER_TEMP/codemender-open-postverify.json" >/dev/null 2>&1; then
-              mv "$RUNNER_TEMP/codemender-open-postverify.json" "$RUNNER_TEMP/codemender-open.json"
-              jq --argjson open_ids "$(jq '[ (if type=="array" then . else (.findings // []) end)[] | (.id // .finding_id // .FindingID // "") | tostring ]' "$RUNNER_TEMP/codemender-open.json")" \
-                'map(select(.id as $i | ($open_ids | index($i)) != null))' \
-                "$RUNNER_TEMP/codemender-triaged.json" > "$RUNNER_TEMP/codemender-triaged-v.json" && mv "$RUNNER_TEMP/codemender-triaged-v.json" "$RUNNER_TEMP/codemender-triaged.json"
-            fi
-          fi
 
           TOTAL_OPEN=$(jq 'length' "$RUNNER_TEMP/codemender-triaged.json" 2>/dev/null || echo 0)
           HIGH_CRIT=$(jq '[.[] | select(.is_target == true)] | length' "$RUNNER_TEMP/codemender-triaged.json" 2>/dev/null || echo 0)
