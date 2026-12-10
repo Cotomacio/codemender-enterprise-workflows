@@ -565,11 +565,11 @@ jobs:
             fi
           fi
 
-          CMD_ARGS=("--fail-on=NONE" "--yes")
+          CMD_ARGS=("--fail-on=NONE" "--yes" "--bypass-warning")
           if [ "$CM_SANDBOX" = "true" ]; then
             CMD_ARGS+=("--sandbox=true")
           else
-            CMD_ARGS+=("--sandbox=false" "--bypass-warning")
+            CMD_ARGS+=("--sandbox=false")
           fi
 
           if [ "$DRY_RUN" = "true" ]; then
@@ -764,11 +764,11 @@ jobs:
           # Optional opt-in exploitability confirmation (cm verify --skip-toolchain-check)
           if [ "$VERIFY_FINDINGS" = "true" ] && [ "$SCAN_EXIT_CODE" = "0" ]; then
             echo "Running cm verify (--skip-toolchain-check) on target findings..."
-            VERIFY_ARGS=("--skip-toolchain-check" "--yes")
+            VERIFY_ARGS=("--skip-toolchain-check" "--yes" "--bypass-warning")
             if [ "$CM_SANDBOX" = "true" ]; then
               VERIFY_ARGS+=("--sandbox=true")
             else
-              VERIFY_ARGS+=("--sandbox=false" "--bypass-warning")
+              VERIFY_ARGS+=("--sandbox=false")
             fi
             if [ -n "${CM_MODEL_INPUT:-}" ]; then
               VERIFY_ARGS+=("--model=${CM_MODEL_INPUT}" "--force-model")
@@ -923,11 +923,11 @@ jobs:
             ] | @tsv
           ' "$RUNNER_TEMP/codemender-triaged.json" > "$RUNNER_TEMP/findings.tsv"
 
-          FIX_ARGS=("--yes")
+          FIX_ARGS=("--yes" "--bypass-warning")
           if [ "$CM_SANDBOX" = "true" ]; then
             FIX_ARGS+=("--sandbox=true")
           else
-            FIX_ARGS+=("--sandbox=false" "--bypass-warning")
+            FIX_ARGS+=("--sandbox=false")
           fi
           if [ -n "${CM_MODEL_INPUT:-}" ]; then
             FIX_ARGS+=("--model=${CM_MODEL_INPUT}" "--force-model")
